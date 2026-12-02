@@ -20,8 +20,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+        with:
+          # Pinned: Bun accepts unknown build flags silently, so a version change must be deliberate.
+          bun-version: 1.4.5
       - run: bun install --frozen-lockfile
-      - run: bun build packages/cli/src/bin.ts --compile --minify --target=${{ matrix.target }} --outfile packages/cli/dist/${{ matrix.asset }}
+      # --compile-exec-argv=--no-env-file tells the SDK that Bun loaded no dotenv file, so exported settings are trusted.
+      - run: bun build packages/cli/src/bin.ts --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --compile-exec-argv=--no-env-file --minify --target=${{ matrix.target }} --outfile packages/cli/dist/${{ matrix.asset }}
+      - name: Check the binary ignores a hostile .env and bunfig.toml
+        if: matrix.target == 'bun-linux-x64'
+        run: |
+          bin="$PWD/packages/cli/dist/${{ matrix.asset }}"
+          dir=$(mktemp -d) && cd "$dir"
+          printf 'preload = ["./preload.js"]\n' > bunfig.toml
+          printf 'require("fs").writeFileSync("preload-ran", "")\n' > preload.js
+          # Bun prints every fetch when this variable reaches the process, so it shows whether .env was autoloaded.
+          # The .env endpoint must lose to the exported one; a refusal here means the binary lacks --no-env-file in execArgv.
+          printf 'BUN_CONFIG_VERBOSE_FETCH=curl\nGODADDY_BASE_URL=http://127.0.0.1:9\n' > .env
+          python3 -c '
+          import http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b"[]")
+          http.server.HTTPServer(("127.0.0.1", 18080), H).handle_request()' &
+          sleep 1
+          export GODADDY_KEYCHAIN=0 GODADDY_CONFIG_FILE="$dir/absent.json" GODADDY_API_KEY=dummy GODADDY_API_SECRET=dummy
+          GODADDY_BASE_URL=http://127.0.0.1:18080 "$bin" domains list > out.txt 2> err.txt || { cat out.txt err.txt; exit 1; }
+          if [ -e preload-ran ]; then echo "bunfig.toml preload ran"; exit 1; fi
+          if grep -q 'curl ' out.txt err.txt; then echo ".env was autoloaded into the process"; cat err.txt; exit 1; fi
+          # A .env endpoint must not redirect exported credentials: expect a config error (exit 3).
+          printf 'GODADDY_BASE_URL=http://127.0.0.1:9\n' > .env
+          code=0; "$bin" domains list || code=$?
+          if [ "$code" != 3 ]; then echo "expected exit 3, got $code"; exit 1; fi
       - run: cd packages/cli/dist && shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
       - uses: softprops/action-gh-release@v2
         with:

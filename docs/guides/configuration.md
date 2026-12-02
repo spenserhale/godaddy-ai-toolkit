@@ -8,12 +8,16 @@ description: Configure GoDaddy credentials once for the SDK, CLI, and MCP server
 CLI and MCP call the SDK's async `loadConfig()` for every operation. Credential precedence is:
 
 ```
-explicit SDK overrides > process env > nearest .env > OS keychain > user config > default
+explicit SDK overrides > process env > ./.env > OS keychain > user config > default
 ```
 
-The resolver walks upward from cwd for the nearest `.env`. User configuration lives at `~/.config/godaddy-toolkit/config.json`, or `$XDG_CONFIG_HOME/godaddy-toolkit/config.json`; `GODADDY_CONFIG_FILE` selects another file. JSON accepts `apiKey`, `apiSecret`, `env`, `baseUrl`, `shopperId`, and `customerId`. Keep secrets out of this plaintext file when using the keychain.
+Which source wins is unchanged, but the recommended setup is the OS keychain (`auth set godaddy`), then a `.env` in the working folder, then exported variables.
+
+The resolver reads `.env` from the working folder only. A `.env` in a parent folder is never read: run from the folder that holds it, export the variables, or move the credentials to the keychain. Only `GODADDY_*` keys are taken from the file, and it is never copied into the process environment. User configuration lives at `~/.config/godaddy-toolkit/config.json`, or `$XDG_CONFIG_HOME/godaddy-toolkit/config.json`; `GODADDY_CONFIG_FILE` selects another file. JSON accepts `apiKey`, `apiSecret`, `env`, `baseUrl`, `shopperId`, and `customerId`. Keep secrets out of this plaintext file when using the keychain.
 
 Only missing credential keys are requested from the keychain, in parallel. An explicit process or project credential never triggers a keychain read for that key. `GODADDY_KEYCHAIN=0` (also `false`, `no`, or `off`) disables automatic lookup from process env or `.env`. Unavailable stores report `keychain.status: unavailable` and resolution continues with other sources. Node SDK callers quietly skip automatic lookup.
+
+The standalone binaries are compiled with `--no-compile-autoload-dotenv` and `--no-compile-autoload-bunfig`, so Bun itself loads neither file from the working folder. They also carry `--no-env-file` in their exec arguments, which tells the resolver that exported settings really were exported. Bun runtime variables such as `HTTPS_PROXY` are export-only for the binaries; a `.env` cannot set them.
 
 Bun normally loads `.env` before application startup, which erases the distinction
 between file credentials and inherited process env. The repository's `bunfig.toml`,
@@ -23,6 +27,17 @@ use `bun --no-env-file run ...`, including in MCP host args as shown below. SDK
 applications using source tracking or migration should use the same launch flag.
 An explicit Bun `--env-file` is process-environment injection and is treated as env.
 See [Bun environment loading](https://bun.com/docs/runtime/environment-variables).
+
+### Endpoint settings in `.env`
+
+`GODADDY_BASE_URL`, `GODADDY_ENV` and `GODADDY_CONFIG_FILE` decide where credentials are sent. From an explicit SDK override, the exported environment, or a user config file that `.env` did not name, they apply as given. From `./.env` they apply only when every credential in use comes from that same file. Credentials from a config file that `.env` names do not count, because `.env` could name any file, including your own user config. Otherwise the CLI stops with a config error (exit 3) before any request, naming the setting, the file, and the credential's key and source, never its value. It does not fall back to the default host. To proceed, export the setting, pass it explicitly, or put the credentials in the same `.env`.
+
+Under Bun without `--no-env-file` (for example a plain `bun run file.ts`), Bun copies `.env`, `.env.local` and the `NODE_ENV` file into the process environment before the resolver runs, expanding `$VAR` references on the way. The resolver cannot tell those values from exported ones, so it assumes the less trusted origin:
+
+- A process value equal to the `./.env` value counts as coming from the file.
+- An endpoint setting that any of those files mentions counts as coming from that file, whatever its value. This is decided when the SDK loads, so editing the file later does not change it for a running process.
+
+Credentials from anywhere else are then refused, even if you exported the setting yourself. Start Bun with `--no-env-file`, as the shebangs, dev scripts and MCP examples do, and exported settings are trusted again. Node and the standalone binaries never load dotenv files this way.
 
 ## OS keychain setup
 

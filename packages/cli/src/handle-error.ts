@@ -8,7 +8,8 @@ export async function resolveConfigOrExit(): Promise<GoDaddyConfig> {
   try {
     return await loadConfig();
   } catch (err) {
-    console.error(`Config error: ${err instanceof Error ? err.message : String(err)}. Run godaddy auth set godaddy, or set GODADDY_API_KEY and GODADDY_API_SECRET.`);
+    if (err instanceof GoDaddyConfigError) console.error(`Config error: ${err.message}.${err.hint ? ` ${err.hint}` : ""}`);
+    else console.error(`Config error: ${err instanceof Error ? err.message : String(err)}. Run godaddy auth set godaddy (preferred), add credentials to ./.env, or export GODADDY_API_KEY and GODADDY_API_SECRET.`);
     process.exit(3);
   }
 }
