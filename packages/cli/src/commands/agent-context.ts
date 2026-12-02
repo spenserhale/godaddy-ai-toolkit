@@ -16,7 +16,7 @@ const CATALOG = {
     orders: ["list","get"],
   },
   topLevel: ["agent-context", "upgrade"],
-  notes: ["Credentials: process env > nearest .env > OS keychain > user config. Store with godaddy auth set godaddy; set GODADDY_KEYCHAIN=0 to disable lookup.", "`godaddy upgrade` self-updates the standalone binary install (see scripts/install.sh); it errors when running from source via `bun run`."],
+  notes: ["Credentials: prefer the OS keychain via godaddy auth set godaddy; ./.env in the working folder and exported env also work. Resolution: process env > ./.env (parent folders are not read) > OS keychain > user config. GODADDY_BASE_URL/GODADDY_ENV/GODADDY_CONFIG_FILE from .env apply only to credentials in the same file, else exit 3. Set GODADDY_KEYCHAIN=0 to disable lookup.", "`godaddy upgrade` self-updates the standalone binary install (see scripts/install.sh); it errors when running from source via `bun run`."],
 } as const;
 
 export const agentContextCommand = buildCommand({

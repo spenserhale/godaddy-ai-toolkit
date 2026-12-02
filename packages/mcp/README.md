@@ -32,8 +32,9 @@ Add this to your Claude Desktop config (`~/Library/Application Support/Claude/cl
 }
 ```
 
-No `env` block is needed after keychain setup. Process env and nearest `.env`
-override keychain; keychain overrides user config. Linux needs a running Secret
+No `env` block is needed after keychain setup. Process env and a `.env` in the
+host's working folder override keychain (parent folders are not read; a `.env`
+endpoint setting applies only to credentials in the same file); keychain overrides user config. Linux needs a running Secret
 Service daemon; macOS may show an access dialog for the host's Bun binary
 (choose Always Allow for the intended binary). For headless use, set
 `GODADDY_KEYCHAIN=0` and inject env through your host or `op run`.

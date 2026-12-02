@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { GoDaddyConfig } from "./types.js";
 import { GoDaddyConfigError } from "./errors.js";
@@ -34,19 +34,42 @@ const ConfigFileSchema = z.object({
   shopperId: z.string().optional(), customerId: z.string().optional(),
 });
 
-/** The nearest .env is the project override; parent files are not merged. */
+/**
+ * Read ./.env from the working folder only. Parent folders are never searched:
+ * a .env higher up the tree may belong to someone else.
+ */
 function readEnvFile(cwd: string): { path: string | null; values: Env } {
-  let current = cwd;
-  while (true) {
-    const path = join(current, ".env");
-    if (existsSync(path)) {
-      try { return { path, values: parseEnv(readFileSync(path, "utf8")) }; }
-      catch { throw new GoDaddyConfigError(`Could not read .env file: ${path}`); }
-    }
-    const parent = dirname(current);
-    if (parent === current) return { path: null, values: {} };
-    current = parent;
-  }
+  const path = join(cwd, ".env");
+  if (!existsSync(path)) return { path: null, values: {} };
+  let text: string;
+  try { text = readFileSync(path, "utf8"); }
+  catch { throw new GoDaddyConfigError(`Could not read .env file: ${path}`); }
+  // Take only this toolkit's own keys; the file is never copied into process.env.
+  const values = Object.fromEntries(Object.entries(parseEnv(text)).filter(([name]) => name.startsWith("GODADDY_")));
+  return { path, values };
+}
+
+/**
+ * Bun's `bun run` copies ./.env into process.env before any code runs, so a
+ * process value equal to the file's value cannot be trusted as exported.
+ * Treat it as coming from the file. Explicitly injected env maps are taken as given.
+ */
+function exportedEnv(env: Env, fileEnv: Env): Env {
+  if (env !== process.env) return env;
+  const result: Env = { ...env };
+  for (const [name, value] of Object.entries(fileEnv)) if (value !== undefined && result[name] === value) delete result[name];
+  return result;
+}
+
+const SOURCE_LABELS: Record<string, string> = { override: "an explicit argument", env: "the exported environment", keychain: "the keychain" };
+function describeSource(source: string): string {
+  if (source in SOURCE_LABELS) return SOURCE_LABELS[source]!;
+  if (source.startsWith("envfile:")) return source.slice("envfile:".length);
+  if (source.startsWith("config:")) return `config file ${source.slice("config:".length)}`;
+  return source;
+}
+function hostOf(url: string): string {
+  try { return new URL(url).host || url; } catch { return url; }
 }
 
 function parseEnv(text: string): Env {
@@ -75,9 +98,10 @@ function readUserConfig(options: ResolveConfigOptions, env: Env, fileEnv: Env) {
 /** Synchronous resolver; injected keychain values can be supplied by loadConfig(). */
 export function resolveConfig(overrides: Partial<GoDaddyConfig> = {}, options: ResolveConfigOptions = {}): ResolvedConfig {
   const cwd = resolve(options.cwd ?? process.cwd());
-  const env = options.env ?? process.env;
   const envFile = readEnvFile(cwd);
+  const env = exportedEnv(options.env ?? process.env, envFile.values);
   const userConfig = readUserConfig(options, env, envFile.values);
+  const configFromEnvFile = Boolean(userConfig) && options.configFile === undefined && !env.GODADDY_CONFIG_FILE && Boolean(envFile.values.GODADDY_CONFIG_FILE);
   const credentialSources: Record<string, string> = {};
   const fields = { GODADDY_API_KEY: "apiKey", GODADDY_API_SECRET: "apiSecret" } as const;
   const credential = (name: keyof typeof fields): string => {
@@ -90,16 +114,43 @@ export function resolveConfig(overrides: Partial<GoDaddyConfig> = {}, options: R
     ];
     for (const [value, source] of candidates) if (value) { credentialSources[name] = source; return value; }
     credentialSources[name] = "missing";
-    if (options.requireCredentials !== false) throw new GoDaddyConfigError(`${name} is required`, "Run godaddy auth set godaddy, or supply credentials through env or .env.");
+    if (options.requireCredentials !== false) throw new GoDaddyConfigError(`${name} is required`, "Run godaddy auth set godaddy to store credentials in the OS keychain (preferred), add them to ./.env, or export GODADDY_API_KEY and GODADDY_API_SECRET.");
     return "";
   };
-  const pick = (name: string) => env[name] || envFile.values[name];
   const apiKey = credential("GODADDY_API_KEY");
   const apiSecret = credential("GODADDY_API_SECRET");
-  const environment = overrides.env ?? pick("GODADDY_ENV") ?? userConfig?.data.env ?? "prod";
+  // Endpoint settings decide where credentials are sent. Track where the winning one came from.
+  const envFileLabel = `envfile:${envFile.path}`;
+  const pickSourced = (name: string): [string | undefined, string | undefined] =>
+    env[name] ? [env[name], "env"] : envFile.values[name] ? [envFile.values[name], envFileLabel] : [undefined, undefined];
+  const configLabel = configFromEnvFile ? envFileLabel : undefined;
+  const [envSetting, envSettingSource] = pickSourced("GODADDY_ENV");
+  const environment = overrides.env ?? envSetting ?? userConfig?.data.env ?? "prod";
   if (environment !== "prod" && environment !== "ote") throw new GoDaddyConfigError("GODADDY_ENV must be prod or ote");
-  const baseUrl = overrides.baseUrl ?? pick("GODADDY_BASE_URL") ?? userConfig?.data.baseUrl ?? ENV_BASE_URLS[environment];
+  const [urlSetting, urlSettingSource] = pickSourced("GODADDY_BASE_URL");
+  const baseUrl = overrides.baseUrl ?? urlSetting ?? userConfig?.data.baseUrl ?? ENV_BASE_URLS[environment];
   if (!z.string().url().safeParse(baseUrl).success) throw new GoDaddyConfigError("GODADDY_BASE_URL must be a valid URL");
+  let endpoint: { setting: string } | undefined;
+  if (overrides.baseUrl === undefined) {
+    if (urlSetting !== undefined) { if (urlSettingSource === envFileLabel) endpoint = { setting: "GODADDY_BASE_URL" }; }
+    else if (userConfig?.data.baseUrl !== undefined) { if (configLabel) endpoint = { setting: "GODADDY_CONFIG_FILE" }; }
+    else if (overrides.env === undefined) {
+      if (envSetting !== undefined) { if (envSettingSource === envFileLabel) endpoint = { setting: "GODADDY_ENV" }; }
+      else if (userConfig?.data.env !== undefined && configLabel) endpoint = { setting: "GODADDY_CONFIG_FILE" };
+    }
+  }
+  if (endpoint) {
+    // A .env may only redirect credentials it supplies itself (or that come from the config file it names).
+    const ownSources = new Set([envFileLabel, ...(configLabel && userConfig ? [`config:${userConfig.path}`] : [])]);
+    for (const name of CREDENTIAL_KEYS) {
+      const source = credentialSources[name];
+      if (!source || source === "missing" || ownSources.has(source)) continue;
+      throw new GoDaddyConfigError(
+        `${endpoint.setting} in ${envFile.path} points at ${hostOf(baseUrl)}, but ${name} comes from ${describeSource(source)}. A .env file can only redirect credentials it supplies itself. Export ${endpoint.setting}, pass it explicitly, or put ${name} in the same .env`,
+      );
+    }
+  }
+  const pick = (name: string) => env[name] || envFile.values[name];
   return {
     apiKey, apiSecret, baseUrl, env: environment,
     shopperId: overrides.shopperId ?? pick("GODADDY_SHOPPER_ID") ?? userConfig?.data.shopperId,
@@ -113,8 +164,8 @@ export function resolveConfig(overrides: Partial<GoDaddyConfig> = {}, options: R
 export async function loadConfig(options: LoadConfigOptions = {}): Promise<ResolvedConfig> {
   const { secretStore, overrides = {}, ...resolveOptions } = options;
   const cwd = resolve(options.cwd ?? process.cwd());
-  const env = options.env ?? process.env;
   const envFile = readEnvFile(cwd);
+  const env = exportedEnv(options.env ?? process.env, envFile.values);
   const keychainSwitch = env.GODADDY_KEYCHAIN ?? envFile.values.GODADDY_KEYCHAIN;
   const disabled = secretStore === null || ["0", "false", "no", "off"].includes((keychainSwitch ?? "").trim().toLowerCase()) || (secretStore === undefined && !hasBunSecrets());
   if (disabled) return resolveConfig(overrides, { ...resolveOptions, keychain: { status: "disabled" } });

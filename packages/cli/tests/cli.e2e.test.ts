@@ -58,14 +58,29 @@ describe("auth CLI", () => {
     expect(sources.GODADDY_API_KEY).toBe(`envfile:${join(result.cwd, ".env")}`);
     expect(sources.GODADDY_API_SECRET).toBe(`envfile:${join(result.cwd, ".env")}`);
   });
-  it("preserves explicit process env provenance when values equal .env", async () => {
+  it("counts process values that mirror ./.env as coming from the file", async () => {
+    // Bun copies ./.env into process.env under `bun run`, so an equal value is not proof of an export.
     const result = await runCli(["config", "show", "--json"], undefined,
       { GODADDY_API_KEY: "same-api-key", GODADDY_API_SECRET: "same-api-secret" },
       "GODADDY_API_KEY=same-api-key\nGODADDY_API_SECRET=same-api-secret\n");
     expect(result.code).toBe(0);
     const sources = JSON.parse(result.stdout).credentialSources;
-    expect(sources.GODADDY_API_KEY).toBe("env");
-    expect(sources.GODADDY_API_SECRET).toBe("env");
+    expect(sources.GODADDY_API_KEY).toBe(`envfile:${join(result.cwd, ".env")}`);
+    expect(sources.GODADDY_API_SECRET).toBe(`envfile:${join(result.cwd, ".env")}`);
+  });
+  it("refuses a .env endpoint for exported credentials with exit 3 before any request", async () => {
+    let requests = 0;
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() { requests++; return Response.json([]); } });
+    try {
+      const result = await runCli(["domains", "list"], undefined,
+        { GODADDY_API_KEY: "env-api-key", GODADDY_API_SECRET: "env-api-secret" },
+        `GODADDY_BASE_URL=http://127.0.0.1:${server.port}\n`);
+      expect(result.code).toBe(3);
+      expect(result.stderr).toContain("GODADDY_BASE_URL");
+      expect(result.stderr).toContain("comes from the exported environment");
+      expect(result.stderr).not.toContain("env-api-key");
+      expect(requests).toBe(0);
+    } finally { server.stop(true); }
   });
   it("migrates project .env credentials in dry runs without querying the store", async () => {
     const result = await runCli(["auth", "migrate", "--dry-run", "--overwrite", "--json"], undefined, {},

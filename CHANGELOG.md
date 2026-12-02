@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- A `.env` file can no longer send keychain or exported credentials to another server. `GODADDY_BASE_URL`, `GODADDY_ENV` and `GODADDY_CONFIG_FILE` read from `.env` now apply only when every credential in use comes from the same file. Otherwise the command stops with a config error (exit 3) before any request, naming the setting, file, and credential source (never the value).
+- Standalone binaries are compiled with `--no-compile-autoload-bunfig` and `--no-compile-autoload-dotenv`, so Bun no longer loads `bunfig.toml` or `.env` from the working folder. Bun runtime variables such as `HTTPS_PROXY` must be exported for the binaries.
+- The binaries workflow pins Bun 1.4.5 and checks the Linux x64 binary against a hostile `.env` and `bunfig.toml` before attaching it.
+
+### Changed
+
+- **Breaking:** a `.env` in a parent folder is no longer read; only `./.env` in the working folder is. Run from the folder that holds it, export the variables, or move the credentials to the keychain with `godaddy auth set godaddy`.
+- A process value equal to the `./.env` value counts as coming from the file, because `bun run` copies `.env` into the environment. Source labels in `config show` and `auth migrate` change accordingly.
+- Missing-credential errors now recommend the keychain first, then `./.env`, then exported variables. Precedence between sources is unchanged.
+
 ## [0.2.1] - 2026-11-10
 
 ### Changed

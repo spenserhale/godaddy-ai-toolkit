@@ -72,8 +72,11 @@ a known issue. Keychain entries reach both CLI and MCP without a `.env` or an MC
 Use `auth migrate --dry-run`, then `auth migrate`, to copy existing plaintext
 credentials; remove copied entries from the reported files yourself.
 
-Credentials resolve from process env, nearest `.env`, OS keychain, then user
-config. Explicit SDK overrides win. Set `GODADDY_KEYCHAIN=0` on headless machines.
+The OS keychain (`godaddy auth set godaddy`) is the recommended store; a `.env`
+in the working folder and exported variables also work. Resolution order is
+process env, `./.env` (working folder only; parent folders are not read), OS
+keychain, then user config. Explicit SDK overrides win. A `.env` can set
+`GODADDY_BASE_URL` or `GODADDY_ENV` only for credentials it supplies itself. Set `GODADDY_KEYCHAIN=0` on headless machines.
 See [configuration](docs/guides/configuration.md) for stdin examples, command
 reference, platform caveats, and recommended MCP setup without an env block;
 see [security](docs/guides/security.md) for credential handling.
