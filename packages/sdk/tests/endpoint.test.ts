@@ -125,6 +125,33 @@ describe("endpoint settings from ./.env", () => {
     }
   });
 
+  it("keeps refusing an endpoint Bun loaded at startup after the .env entry is removed", async () => {
+    // Plain `bun` copies ./.env into process.env before the SDK loads; a long-lived process
+    // must not start trusting that value as exported once the file changes.
+    const cwd = directory(); const scripts = directory();
+    writeFileSync(join(cwd, ".env"), `GODADDY_BASE_URL=${listener}\n`);
+    const script = join(scripts, "long-lived.ts");
+    writeFileSync(script, `
+      import { writeFileSync } from "node:fs";
+      import { GoDaddyClient, GoDaddyConfigError, loadConfig } from ${JSON.stringify(join(import.meta.dir, "../src/index.ts"))};
+      const values: Record<string, string> = ${JSON.stringify(KEYCHAIN)};
+      const secretStore = { description: "memory", async get(name: string) { return values[name] ?? null; }, async set() {}, async delete() { return false; } };
+      async function attempt() {
+        try { await new GoDaddyClient(await loadConfig({ configFile: null, secretStore })).listDomains(); return "sent"; }
+        catch (error) { return error instanceof GoDaddyConfigError ? "refused" : String(error); }
+      }
+      const first = await attempt();
+      writeFileSync(".env", "UNRELATED=1\\n");
+      console.log(JSON.stringify({ first, second: await attempt() }));
+    `);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GODADDY_") && name !== "NODE_ENV"));
+    const child = Bun.spawn([process.execPath, script], { cwd, env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({ first: "refused", second: "refused" });
+    expect(hits).toEqual([]);
+  });
+
   it("leaves diagnostics alone when no credential is resolved", async () => {
     const cwd = directory(); writeFileSync(join(cwd, ".env"), `GODADDY_BASE_URL=${listener}\n`);
     const config = await loadConfig({ cwd, env: {}, configFile: null, secretStore: null, requireCredentials: false });

@@ -24,7 +24,8 @@ jobs:
           # Pinned: Bun accepts unknown build flags silently, so a version change must be deliberate.
           bun-version: 1.4.5
       - run: bun install --frozen-lockfile
-      - run: bun build packages/cli/src/bin.ts --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --minify --target=${{ matrix.target }} --outfile packages/cli/dist/${{ matrix.asset }}
+      # --compile-exec-argv=--no-env-file tells the SDK that Bun loaded no dotenv file, so exported settings are trusted.
+      - run: bun build packages/cli/src/bin.ts --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --compile-exec-argv=--no-env-file --minify --target=${{ matrix.target }} --outfile packages/cli/dist/${{ matrix.asset }}
       - name: Check the binary ignores a hostile .env and bunfig.toml
         if: matrix.target == 'bun-linux-x64'
         run: |
@@ -33,7 +34,8 @@ jobs:
           printf 'preload = ["./preload.js"]\n' > bunfig.toml
           printf 'require("fs").writeFileSync("preload-ran", "")\n' > preload.js
           # Bun prints every fetch when this variable reaches the process, so it shows whether .env was autoloaded.
-          printf 'BUN_CONFIG_VERBOSE_FETCH=curl\n' > .env
+          # The .env endpoint must lose to the exported one; a refusal here means the binary lacks --no-env-file in execArgv.
+          printf 'BUN_CONFIG_VERBOSE_FETCH=curl\nGODADDY_BASE_URL=http://127.0.0.1:9\n' > .env
           python3 -c '
           import http.server
           class H(http.server.BaseHTTPRequestHandler):

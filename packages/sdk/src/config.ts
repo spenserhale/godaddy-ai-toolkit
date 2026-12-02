@@ -49,16 +49,56 @@ function readEnvFile(cwd: string): { path: string | null; values: Env } {
   return { path, values };
 }
 
+const ENDPOINT_KEYS = ["GODADDY_BASE_URL", "GODADDY_ENV", "GODADDY_CONFIG_FILE"] as const;
+/** Files Bun copies into process.env at startup, lowest precedence first. */
+const BUN_DOTENV_FILES = [".env", ".env.development", ".env.production", ".env.test", ".env.local"];
+
 /**
- * Bun's `bun run` copies ./.env into process.env before any code runs, so a
- * process value equal to the file's value cannot be trusted as exported.
- * Treat it as coming from the file. Explicitly injected env maps are taken as given.
+ * Whether Bun may have copied dotenv files into process.env when this process started.
+ * Node never does. Bun skips it under --no-env-file, which the shebangs, dev scripts and
+ * MCP docs pass, and which the release binaries carry through --compile-exec-argv.
  */
-function exportedEnv(env: Env, fileEnv: Env): Env {
-  if (env !== process.env) return env;
+function dotenvAutoloadPossible(): boolean {
+  return typeof Bun !== "undefined" && !process.execArgv.includes("--no-env-file");
+}
+
+/**
+ * Endpoint settings that Bun may have loaded from a dotenv file, with the value seen then.
+ * Value comparison with ./.env is not enough: Bun expands $VAR references, parses quotes its
+ * own way, and also loads .env.local and friends. So any mention of the key in one of those
+ * files counts. This is captured once, at first import, so that editing the file later does
+ * not turn the injected value into a trusted export.
+ */
+function scanAutoloadedEndpoints(cwd: string, env: Env): Record<string, { value: string; file: string }> {
+  const found: Record<string, { value: string; file: string }> = {};
+  for (const name of BUN_DOTENV_FILES) {
+    const file = join(cwd, name);
+    let text: string;
+    try { text = readFileSync(file, "utf8"); } catch { continue; }
+    for (const key of ENDPOINT_KEYS) {
+      const value = env[key];
+      if (value !== undefined && text.includes(key)) found[key] = { value, file };
+    }
+  }
+  return found;
+}
+const startupAutoload = dotenvAutoloadPossible() ? scanAutoloadedEndpoints(process.cwd(), process.env) : {};
+
+/**
+ * Split process.env into what was exported and what Bun copied from a dotenv file.
+ * A value equal to ./.env counts as the file's (it is dropped here and read from the file).
+ * An endpoint setting Bun loaded at startup, still unchanged, keeps its value but is labelled
+ * with that file. When it is ambiguous, endpoints are assumed to come from the file and
+ * credentials are not, so the check below fails closed. Explicitly injected env maps, and
+ * processes where Bun did not autoload, are taken as given.
+ */
+function exportedEnv(env: Env, fileEnv: Env): { env: Env; autoloaded: Record<string, string> } {
+  if (env !== process.env || !dotenvAutoloadPossible()) return { env, autoloaded: {} };
   const result: Env = { ...env };
   for (const [name, value] of Object.entries(fileEnv)) if (value !== undefined && result[name] === value) delete result[name];
-  return result;
+  const autoloaded: Record<string, string> = {};
+  for (const [name, seen] of Object.entries(startupAutoload)) if (result[name] === seen.value) autoloaded[name] = seen.file;
+  return { env: result, autoloaded };
 }
 
 const SOURCE_LABELS: Record<string, string> = { override: "an explicit argument", env: "the exported environment", keychain: "the keychain" };
@@ -99,9 +139,8 @@ function readUserConfig(options: ResolveConfigOptions, env: Env, fileEnv: Env) {
 export function resolveConfig(overrides: Partial<GoDaddyConfig> = {}, options: ResolveConfigOptions = {}): ResolvedConfig {
   const cwd = resolve(options.cwd ?? process.cwd());
   const envFile = readEnvFile(cwd);
-  const env = exportedEnv(options.env ?? process.env, envFile.values);
+  const { env, autoloaded } = exportedEnv(options.env ?? process.env, envFile.values);
   const userConfig = readUserConfig(options, env, envFile.values);
-  const configFromEnvFile = Boolean(userConfig) && options.configFile === undefined && !env.GODADDY_CONFIG_FILE && Boolean(envFile.values.GODADDY_CONFIG_FILE);
   const credentialSources: Record<string, string> = {};
   const fields = { GODADDY_API_KEY: "apiKey", GODADDY_API_SECRET: "apiSecret" } as const;
   const credential = (name: keyof typeof fields): string => {
@@ -122,31 +161,38 @@ export function resolveConfig(overrides: Partial<GoDaddyConfig> = {}, options: R
   // Endpoint settings decide where credentials are sent. Track where the winning one came from.
   const envFileLabel = `envfile:${envFile.path}`;
   const pickSourced = (name: string): [string | undefined, string | undefined] =>
-    env[name] ? [env[name], "env"] : envFile.values[name] ? [envFile.values[name], envFileLabel] : [undefined, undefined];
-  const configLabel = configFromEnvFile ? envFileLabel : undefined;
+    env[name] ? [env[name], autoloaded[name] ? `envfile:${autoloaded[name]}` : "env"]
+      : envFile.values[name] ? [envFile.values[name], envFileLabel] : [undefined, undefined];
+  const fromFile = (source: string | undefined) => source?.startsWith("envfile:") ? source : undefined;
+  const configLabel = userConfig && options.configFile === undefined ? fromFile(pickSourced("GODADDY_CONFIG_FILE")[1]) : undefined;
   const [envSetting, envSettingSource] = pickSourced("GODADDY_ENV");
   const environment = overrides.env ?? envSetting ?? userConfig?.data.env ?? "prod";
   if (environment !== "prod" && environment !== "ote") throw new GoDaddyConfigError("GODADDY_ENV must be prod or ote");
   const [urlSetting, urlSettingSource] = pickSourced("GODADDY_BASE_URL");
   const baseUrl = overrides.baseUrl ?? urlSetting ?? userConfig?.data.baseUrl ?? ENV_BASE_URLS[environment];
   if (!z.string().url().safeParse(baseUrl).success) throw new GoDaddyConfigError("GODADDY_BASE_URL must be a valid URL");
-  let endpoint: { setting: string } | undefined;
+  let endpoint: { setting: string; source: string } | undefined;
+  const set = (setting: string, source: string | undefined) => { if (source) endpoint = { setting, source }; };
   if (overrides.baseUrl === undefined) {
-    if (urlSetting !== undefined) { if (urlSettingSource === envFileLabel) endpoint = { setting: "GODADDY_BASE_URL" }; }
-    else if (userConfig?.data.baseUrl !== undefined) { if (configLabel) endpoint = { setting: "GODADDY_CONFIG_FILE" }; }
+    if (urlSetting !== undefined) set("GODADDY_BASE_URL", fromFile(urlSettingSource));
+    else if (userConfig?.data.baseUrl !== undefined) set("GODADDY_CONFIG_FILE", configLabel);
     else if (overrides.env === undefined) {
-      if (envSetting !== undefined) { if (envSettingSource === envFileLabel) endpoint = { setting: "GODADDY_ENV" }; }
-      else if (userConfig?.data.env !== undefined && configLabel) endpoint = { setting: "GODADDY_CONFIG_FILE" };
+      if (envSetting !== undefined) set("GODADDY_ENV", fromFile(envSettingSource));
+      else if (userConfig?.data.env !== undefined) set("GODADDY_CONFIG_FILE", configLabel);
     }
   }
   if (endpoint) {
     // A .env may only redirect credentials it supplies itself (or that come from the config file it names).
-    const ownSources = new Set([envFileLabel, ...(configLabel && userConfig ? [`config:${userConfig.path}`] : [])]);
+    const { setting, source: endpointSource } = endpoint;
+    const file = endpointSource.slice("envfile:".length);
+    const ownSources = new Set([endpointSource, ...(configLabel && userConfig ? [`config:${userConfig.path}`] : [])]);
     for (const name of CREDENTIAL_KEYS) {
       const source = credentialSources[name];
       if (!source || source === "missing" || ownSources.has(source)) continue;
-      throw new GoDaddyConfigError(
-        `${endpoint.setting} in ${envFile.path} points at ${hostOf(baseUrl)}, but ${name} comes from ${describeSource(source)}. A .env file can only redirect credentials it supplies itself. Export ${endpoint.setting}, pass it explicitly, or put ${name} in the same .env`,
+      const detail = `points at ${hostOf(baseUrl)}, but ${name} comes from ${describeSource(source)}`;
+      throw new GoDaddyConfigError(autoloaded[setting]
+        ? `${setting} ${detail}. Bun loaded ${file} into the environment at startup and that file sets ${setting}, so the value cannot be trusted as exported. Start Bun with --no-env-file, or remove ${setting} from ${file}`
+        : `${setting} in ${file} ${detail}. A .env file can only redirect credentials it supplies itself. Export ${setting}, pass it explicitly, or put ${name} in the same .env`,
       );
     }
   }
@@ -165,7 +211,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Resol
   const { secretStore, overrides = {}, ...resolveOptions } = options;
   const cwd = resolve(options.cwd ?? process.cwd());
   const envFile = readEnvFile(cwd);
-  const env = exportedEnv(options.env ?? process.env, envFile.values);
+  const { env } = exportedEnv(options.env ?? process.env, envFile.values);
   const keychainSwitch = env.GODADDY_KEYCHAIN ?? envFile.values.GODADDY_KEYCHAIN;
   const disabled = secretStore === null || ["0", "false", "no", "off"].includes((keychainSwitch ?? "").trim().toLowerCase()) || (secretStore === undefined && !hasBunSecrets());
   if (disabled) return resolveConfig(overrides, { ...resolveOptions, keychain: { status: "disabled" } });

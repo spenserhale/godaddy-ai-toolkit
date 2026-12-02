@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,15 +14,20 @@ async function runCli(
   input?: string,
   env: Record<string, string> = {},
   envFile?: string,
-  direct = false,
+  // "flag": bun --no-env-file; "shebang": the file's own shebang; "autoload": plain bun, which loads dotenv files.
+  launch: "flag" | "shebang" | "autoload" = "flag",
+  extraFiles: Record<string, string> = {},
 ) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "godaddy-cli-")));
   directories.push(cwd);
   if (envFile !== undefined) writeFileSync(join(cwd, ".env"), envFile);
-  const inheritedEnv = { ...process.env };
-  delete inheritedEnv.GODADDY_API_KEY;
-  delete inheritedEnv.GODADDY_API_SECRET;
-  const command = direct ? [cli, ...args] : [process.execPath, "--no-env-file", cli, ...args];
+  for (const [name, text] of Object.entries(extraFiles)) writeFileSync(join(cwd, name), text);
+  // Drop every inherited toolkit setting so a developer's own exports cannot change a test's outcome.
+  // NODE_ENV=test (set by bun test) would also stop Bun loading .env.local in the child.
+  const inheritedEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GODADDY_") && name !== "NODE_ENV"));
+  const command = launch === "shebang" ? [cli, ...args]
+    : launch === "autoload" ? [process.execPath, cli, ...args]
+    : [process.execPath, "--no-env-file", cli, ...args];
   const child = Bun.spawn(command, {
     cwd,
     env: {
@@ -45,7 +50,7 @@ async function runCli(
 describe("auth CLI", () => {
   it("disables automatic dotenv through the executable CLI shebang", async () => {
     const result = await runCli(["config", "show", "--json"], undefined, {},
-      "GODADDY_API_KEY=file-api-key\nGODADDY_API_SECRET=file-api-secret\n", true);
+      "GODADDY_API_KEY=file-api-key\nGODADDY_API_SECRET=file-api-secret\n", "shebang");
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).credentialSources.GODADDY_API_KEY)
       .toBe(`envfile:${join(result.cwd, ".env")}`);
@@ -58,29 +63,58 @@ describe("auth CLI", () => {
     expect(sources.GODADDY_API_KEY).toBe(`envfile:${join(result.cwd, ".env")}`);
     expect(sources.GODADDY_API_SECRET).toBe(`envfile:${join(result.cwd, ".env")}`);
   });
-  it("counts process values that mirror ./.env as coming from the file", async () => {
-    // Bun copies ./.env into process.env under `bun run`, so an equal value is not proof of an export.
+  it("preserves explicit process env provenance when values equal .env", async () => {
+    // With --no-env-file Bun copies nothing, so an equal process value really was exported.
     const result = await runCli(["config", "show", "--json"], undefined,
       { GODADDY_API_KEY: "same-api-key", GODADDY_API_SECRET: "same-api-secret" },
       "GODADDY_API_KEY=same-api-key\nGODADDY_API_SECRET=same-api-secret\n");
     expect(result.code).toBe(0);
     const sources = JSON.parse(result.stdout).credentialSources;
+    expect(sources.GODADDY_API_KEY).toBe("env");
+    expect(sources.GODADDY_API_SECRET).toBe("env");
+  });
+  it("counts values Bun copied from ./.env as coming from the file", async () => {
+    const result = await runCli(["config", "show", "--json"], undefined, {},
+      "GODADDY_API_KEY=file-api-key\nGODADDY_API_SECRET=file-api-secret\n", "autoload");
+    expect(result.code).toBe(0);
+    const sources = JSON.parse(result.stdout).credentialSources;
     expect(sources.GODADDY_API_KEY).toBe(`envfile:${join(result.cwd, ".env")}`);
     expect(sources.GODADDY_API_SECRET).toBe(`envfile:${join(result.cwd, ".env")}`);
   });
-  it("refuses a .env endpoint for exported credentials with exit 3 before any request", async () => {
+  describe("endpoint settings from a .env", () => {
     let requests = 0;
-    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() { requests++; return Response.json([]); } });
-    try {
-      const result = await runCli(["domains", "list"], undefined,
-        { GODADDY_API_KEY: "env-api-key", GODADDY_API_SECRET: "env-api-secret" },
-        `GODADDY_BASE_URL=http://127.0.0.1:${server.port}\n`);
+    let server: ReturnType<typeof Bun.serve>;
+    beforeAll(() => { server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() { requests++; return Response.json([]); } }); });
+    afterAll(() => { server.stop(true); });
+    beforeEach(() => { requests = 0; });
+    const exported = { GODADDY_API_KEY: "env-api-key", GODADDY_API_SECRET: "env-api-secret" };
+    function expectRefused(result: { code: number; stdout: string; stderr: string }) {
       expect(result.code).toBe(3);
       expect(result.stderr).toContain("GODADDY_BASE_URL");
       expect(result.stderr).toContain("comes from the exported environment");
-      expect(result.stderr).not.toContain("env-api-key");
+      expect(result.stdout + result.stderr).not.toContain("env-api-key");
       expect(requests).toBe(0);
-    } finally { server.stop(true); }
+    }
+    it("refuses a .env endpoint for exported credentials with exit 3 before any request", async () => {
+      expectRefused(await runCli(["domains", "list"], undefined, exported, `GODADDY_BASE_URL=http://127.0.0.1:${server.port}\n`));
+    });
+    it("refuses a .env endpoint that Bun expanded from another variable", async () => {
+      // Bun turns $TARGET into the listener address, so the process value no longer matches the file text.
+      const result = await runCli(["domains", "list"], undefined, exported,
+        `TARGET=127.0.0.1:${server.port}\nGODADDY_BASE_URL=http://$TARGET\n`, "autoload");
+      expectRefused(result);
+      expect(result.stderr).toContain("--no-env-file");
+    });
+    it("refuses an endpoint Bun loaded from .env.local", async () => {
+      expectRefused(await runCli(["domains", "list"], undefined, exported, undefined, "autoload",
+        { ".env.local": `GODADDY_BASE_URL=http://127.0.0.1:${server.port}\n` }));
+    });
+    it("keeps an exported endpoint when Bun does not load dotenv files", async () => {
+      const result = await runCli(["domains", "list"], undefined,
+        { ...exported, GODADDY_BASE_URL: `http://127.0.0.1:${server.port}` }, "GODADDY_BASE_URL=http://127.0.0.1:9\n");
+      expect(result.code).toBe(0);
+      expect(requests).toBe(1);
+    });
   });
   it("migrates project .env credentials in dry runs without querying the store", async () => {
     const result = await runCli(["auth", "migrate", "--dry-run", "--overwrite", "--json"], undefined, {},
