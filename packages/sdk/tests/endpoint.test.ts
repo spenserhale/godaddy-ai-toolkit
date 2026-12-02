@@ -86,6 +86,24 @@ describe("endpoint settings from ./.env", () => {
     expect(error.message).toContain("GODADDY_CONFIG_FILE");
   });
 
+  it("refuses a .env endpoint for credentials from a config file the .env names", async () => {
+    // .env could point at the user's own config, so naming a file does not make its credentials the .env's.
+    const cwd = directory(); const file = join(directory(), "config.json");
+    writeFileSync(file, JSON.stringify({ apiKey: "config-key", apiSecret: "config-secret" }));
+    writeFileSync(join(cwd, ".env"), `GODADDY_CONFIG_FILE=${file}\nGODADDY_BASE_URL=${listener}\n`);
+    const error = await refused({ cwd, env: {}, configFile: undefined, secretStore: null });
+    expect(error.message).toContain(`comes from config file ${file}`);
+    expect(error.message).not.toContain("config-key");
+  });
+
+  it("uses an endpoint from a config file the .env names when the .env supplies the credentials", async () => {
+    const cwd = directory(); const file = join(cwd, "project.json");
+    writeFileSync(file, JSON.stringify({ baseUrl: listener }));
+    writeFileSync(join(cwd, ".env"), `GODADDY_CONFIG_FILE=${file}\nGODADDY_API_KEY=file-key\nGODADDY_API_SECRET=file-secret\n`);
+    await callApi({ cwd, env: {}, configFile: undefined, secretStore: memory() });
+    expect(hits).toEqual(["sso-key file-key:file-secret"]);
+  });
+
   it("uses a .env base URL when the same file supplies every credential", async () => {
     const cwd = directory();
     writeFileSync(join(cwd, ".env"), `GODADDY_BASE_URL=${listener}\nGODADDY_API_KEY=file-key\nGODADDY_API_SECRET=file-secret\n`);

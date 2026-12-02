@@ -182,13 +182,13 @@ export function resolveConfig(overrides: Partial<GoDaddyConfig> = {}, options: R
     }
   }
   if (endpoint) {
-    // A .env may only redirect credentials it supplies itself (or that come from the config file it names).
+    // A dotenv file may only redirect credentials it supplies itself. A config file it names does
+    // not count: the file can name any path, including the user's own config.
     const { setting, source: endpointSource } = endpoint;
     const file = endpointSource.slice("envfile:".length);
-    const ownSources = new Set([endpointSource, ...(configLabel && userConfig ? [`config:${userConfig.path}`] : [])]);
     for (const name of CREDENTIAL_KEYS) {
       const source = credentialSources[name];
-      if (!source || source === "missing" || ownSources.has(source)) continue;
+      if (!source || source === "missing" || source === endpointSource) continue;
       const detail = `points at ${hostOf(baseUrl)}, but ${name} comes from ${describeSource(source)}`;
       throw new GoDaddyConfigError(autoloaded[setting]
         ? `${setting} ${detail}. Bun loaded ${file} into the environment at startup and that file sets ${setting}, so the value cannot be trusted as exported. Start Bun with --no-env-file, or remove ${setting} from ${file}`
