@@ -74,4 +74,4 @@ const routes = buildRouteMap({
   docs: { brief: "GoDaddy CLI — agent-native commands for domains, DNS, certificates, and orders" },
 });
 
-export const app = buildApplication(routes, { name: "godaddy", versionInfo: { currentVersion: "0.2.1" } });
+export const app = buildApplication(routes, { name: "godaddy", versionInfo: { currentVersion: "0.3.0" } });
