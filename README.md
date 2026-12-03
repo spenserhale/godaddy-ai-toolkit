@@ -29,6 +29,8 @@ verifies its SHA256, and installs to `$HOME/.local/bin/godaddy`. Pin a specific
 version with `GODADDY_TOOLKIT_VERSION=v0.3.0` or change the install directory
 with `GODADDY_TOOLKIT_INSTALL=$HOME/bin`.
 
+The release workflow signs and notarizes the Apple Silicon and Intel macOS binaries.
+
 **Windows:** grab `godaddy-windows-x64.exe` from the
 [latest release](https://github.com/spenserhale/godaddy-ai-toolkit/releases/latest)
 and put it on your `PATH`.
